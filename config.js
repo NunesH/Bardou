@@ -4,6 +4,6 @@
 // NUNCA coloque aqui a chave "secret" / "service_role".
 // Enquanto estiver vazio, o painel abre em modo demonstração (dados só neste navegador).
 window.CQ_CONFIG = {
-  url: '',   // ex.: 'https://abcdefgh.supabase.co'
-  key: ''    // ex.: 'sb_publishable_xxxxxxxxxxxxxxxx'
+  url: 'https://jwrdlrphnxngtfcznwkm.supabase.co',   // ex.: 'https://abcdefgh.supabase.co'
+  key: 'sb_publishable_eqaqSBSOQgoWrJ-V105mdQ_Q-gU9SAH'    // ex.: 'sb_publishable_xxxxxxxxxxxxxxxx'
 };
