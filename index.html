@@ -84,6 +84,12 @@ dialog.estreito{width:min(420px,92vw)}
 .toast{position:fixed;left:50%;transform:translateX(-50%);bottom:64px;max-width:min(560px,92vw);padding:10px 16px;border-radius:10px;font-size:14px;z-index:20;background:var(--card);border:1px solid var(--line)}
 .toast.erro{border-color:var(--neg);color:var(--negt)}
 .toast.ok{border-color:var(--ok);color:var(--okt)}
+dialog button.del{background:var(--neg);color:#F8F7F1}dialog p{margin:8px 0}
+.dl{margin-top:6px;font-size:13px}.dl .low,.dl .ok{font-weight:700}
+.tm{display:grid;grid-template-columns:minmax(96px,150px) 1fr auto;gap:12px;align-items:center;margin:10px 0}
+.trk{height:10px;background:var(--line);border-radius:999px;overflow:hidden}.trk i{display:block;height:100%;background:var(--ok);border-radius:999px}
+.tm b{font-weight:700;text-align:right;min-width:70px}
+#temas{margin-top:14px}
 </style>
 </head>
 <body>
@@ -143,7 +149,7 @@ const uuid = () => {
 };
 const ts = s => s ? String(s).replace(/(\.\d{3})\d+/, '$1') : s;   // microssegundos -> milissegundos (Safari)
 class Aviso extends Error { constructor(m, o = {}) { super(m); Object.assign(this, o); } }
-const vazio = () => ({estoque:[], vendas:[], gastos:[], entradas:[]});
+const vazio = () => ({estoque:[], vendas:[], gastos:[], entradas:[], ultima: null});
 let db = vazio(), tab = 'resumo', mes = hoje().slice(0,7);
 
 // ===== Campos do painel <-> colunas do banco =====
@@ -185,6 +191,7 @@ function erroDe(e){
   if (code === '42501') return new Aviso('Sem permissão para gravar. Confira se o seu e-mail está na lista de membros.');
   if (code === '23514') return new Aviso('O banco recusou algum valor. Confira os números e os campos obrigatórios.');
   if (code === '23503') return new Aviso('O item informado não existe no estoque.');
+  if (code === '23505') return new Aviso('Já existe um item com esse nome.');
   return new Aviso(`Erro ao falar com o banco (${code}): ${msg}`);
 }
 const igual = (linha, payload) => Object.keys(payload).every(k => String(linha[k] ?? '') === String(payload[k] ?? ''));
@@ -215,6 +222,11 @@ const SupaStore = {
       }
       out[t] = linhas.map(r => fromDb(t, r));
     }));
+    out.ultima = null;   // a última alteração vem do histórico, porque uma exclusão não deixa linha para consultar
+    try {
+      const {data, error} = await comTempo(this.c.from('auditoria').select('quando,quem').order('quando', {ascending: false}).limit(1));
+      if (!error && data && data[0]) out.ultima = {at: ts(data[0].quando), quem: data[0].quem};
+    } catch (e) {}
     return out;
   },
   async insert(t, row, id){
@@ -236,6 +248,19 @@ const SupaStore = {
     const r = await comTempo(this.c.from(t).select('*').eq('id', id).maybeSingle());
     if (r.error) throw erroDe(r.error);
     if (r.data && igual(r.data, payload)) return fromDb(t, r.data);   // a tentativa anterior já tinha gravado
+    throw new Aviso(MSG_CONFLITO, {conflito: true});
+  },
+  async remove(t, id, versao){
+    const {data, error} = await comTempo(this.c.from(t).delete().eq('id', id).eq('versao', versao).select());
+    if (error) {
+      if (error.code === '23503') throw new Aviso('Este item tem entradas lançadas. Exclua primeiro as entradas dele.');
+      if (error.code === '42501') throw new Aviso('O banco ainda não permite excluir. Rode o arquivo atualizacao-02-excluir.sql no Supabase.');
+      throw erroDe(error);
+    }
+    if (data.length) return;
+    const r = await comTempo(this.c.from(t).select('id').eq('id', id).maybeSingle());
+    if (r.error) throw erroDe(r.error);
+    if (!r.data) return;   // já tinha sido excluído (tentativa anterior ou outro sócio): não é erro
     throw new Aviso(MSG_CONFLITO, {conflito: true});
   },
   subscribe(onLinha, onStatus){
@@ -275,7 +300,17 @@ const LocalStore = {
     const d = this._ler(), i = d[t].findIndex(r => r.id === id);
     if (i < 0 || d[t][i].versao !== versao) throw new Aviso(MSG_CONFLITO, {conflito: true});
     const r = {...d[t][i], ...this._norm(t, row), versao: versao + 1, updated_at: new Date().toISOString(), updated_by: 'demo'};
+    if (t === 'estoque' && r.item !== d[t][i].item) {
+      if (d.estoque.some(x => x.id !== id && String(x.item).toLowerCase() === String(r.item).toLowerCase())) throw new Aviso('Já existe um item com esse nome.');
+      d.entradas.forEach(x => { if (x.item === d[t][i].item) x.item = r.item; });   // renomear acompanha as entradas
+    }
     d[t][i] = r; this._gravar(d); return r;
+  },
+  async remove(t, id, versao){
+    const d = this._ler(), i = d[t].findIndex(r => r.id === id); if (i < 0) return;
+    if (d[t][i].versao !== versao) throw new Aviso(MSG_CONFLITO, {conflito: true});
+    if (t === 'estoque' && d.entradas.some(x => x.item === d.estoque[i].item)) throw new Aviso('Este item tem entradas lançadas. Exclua primeiro as entradas dele.');
+    d[t].splice(i, 1); d.ultima = {at: new Date().toISOString(), quem: 'demo'}; this._gravar(d);
   },
   subscribe(){}, unsubscribe(){}
 };
@@ -292,19 +327,24 @@ function toast(msg, tipo = 'erro'){
   clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, 9000);
 }
 function rodape(){
-  const r = TABELAS.flatMap(t => db[t]).filter(x => x.updated_at).reduce((m, x) => !m || Date.parse(x.updated_at) > Date.parse(m.updated_at) ? x : m, null);
-  const quem = r && String(r.updated_by || '').includes('@') ? ' · por ' + r.updated_by.split('@')[0] : '';
+  const r0 = TABELAS.flatMap(t => db[t]).filter(x => x.updated_at).reduce((m, x) => !m || Date.parse(x.updated_at) > Date.parse(m.updated_at) ? x : m, null);
+  const u = db.ultima, usaU = !!(u && u.at && (!r0 || Date.parse(u.at) > Date.parse(r0.updated_at)));   // uma exclusão também é atualização
+  const quando = usaU ? u.at : r0 && r0.updated_at, por = String((usaU ? u.quem : r0 && r0.updated_by) || '');
+  const quem = por.includes('@') ? ' · por ' + por.split('@')[0] : '';
   const rotulo = {ini: 'Conectando…', ok: 'Sincronizado', sync: 'Sincronizando…', off: 'Sem conexão: novos lançamentos ficam bloqueados até voltar', demo: 'Modo demonstração: dados só neste navegador, não compartilhados'}[est.estado];
   $('#rdot').className = 'st-' + est.estado;
   $('#rst').textContent = rotulo;
-  $('#rup').textContent = 'Última atualização: ' + (r ? fmtData.format(new Date(r.updated_at)).replace(',', ' às') + quem : '—')
+  $('#rup').textContent = 'Última atualização: ' + (quando ? fmtData.format(new Date(quando)).replace(',', ' às') + quem : '—')
     + (est.ultimo ? ' · verificado às ' + fmtHora.format(est.ultimo) : '');
   $('#rusr').textContent = NUVEM ? (est.email || '') : '';
   document.querySelectorAll('#rodape .nuv').forEach(b => { b.hidden = !NUVEM; });
 }
 function aplica(t, ev, r){
   const l = db[t], i = l.findIndex(x => x.id === r.id);
-  if (ev === 'DELETE') { if (i >= 0) l.splice(i, 1); return; }
+  if (ev === 'DELETE') {   // o aviso em tempo real da minha própria exclusão chega depois e não acha mais a linha: não sobrescreve o "por quem"
+    if (i >= 0) { l.splice(i, 1); db.ultima = {at: new Date().toISOString(), quem: r.quem || ''}; }
+    return;
+  }
   if (i < 0) l.push(r);
   else if (r.versao >= l[i].versao) l[i] = r;   // ignora aviso atrasado, que sobrescreveria um dado mais novo
 }
@@ -376,6 +416,13 @@ async function edit(t, id, row, versao){
   escritas++; aplica(t, 'UPDATE', r); est.ultimo = new Date(); setEstado(NUVEM ? 'ok' : 'demo'); render();
   return r;
 }
+async function del(t, id, versao){
+  podeGravar();
+  try { await store.remove(t, id, versao); }
+  catch (e) { e = erroDe(e); falhaDeRede(e); if (e.conflito) sincroniza(); throw e; }
+  if (!iniciado) return;
+  escritas++; aplica(t, 'DELETE', {id, quem: est.email || 'demo'}); est.ultimo = new Date(); setEstado(NUVEM ? 'ok' : 'demo'); render();
+}
 
 // ===== Aviso de estoque, formulários e edição =====
 const LIMITE = 5, vigiado = e => e.tipo === 'kit' && /^(Quadros|Caixa)/.test(e.item);
@@ -392,17 +439,51 @@ function avisoEstoque(){
 const achar = (t, id) => db[t].find(r => r.id === id) || (toast('Registro não encontrado: a tela foi atualizada.'), sincroniza(), null);
 const CAMPOS_ITEM = [['item','Nome do item'],['tipo','Tipo',0,['revenda','kit','fixo']],['custo','Custo por unidade (R$)','number'],['inicial','Estoque inicial (vazio = sem controle)','number']];
 const CAMPOS_ENTRADA = () => [['data','Data','date'],['item','Item',0,db.estoque.map(e => e.item)],['qtd','Quantidade','number'],['valor','Valor pago (R$)','number']];
-const CAMPOS_GASTO = [['data','Data','date'],['categoria','Categoria',0,['Marketing','Outros']],['desc','Descrição'],['valor','Valor (R$)','number']];
+const CAMPOS_GASTO = [['data','Data','date'],['categoria','Categoria',0,['Marketing','Incidente','Outros']],['desc','Descrição'],['valor','Valor (R$)','number']];
 const novoItem = () => modal('Novo item', CAMPOS_ITEM, 'estoque');
-const editaItem = id => { const r = achar('estoque', id); if (r) modal('Editar item', CAMPOS_ITEM, 'estoque', r, id); };
+const CAMPOS_ITEM_EDIT = CAMPOS_ITEM.map(c => c[0] === 'inicial' ? ['inicial', 'Quantidade em estoque agora (vazio = sem controle)', 'number'] : c);
+const editaItem = id => {
+  const r = achar('estoque', id); if (!r) return;
+  const a = atual(r), delta = a === null ? 0 : a - r.inicial;   // delta = entradas - vendas já consumidas
+  modal('Editar item', CAMPOS_ITEM_EDIT, 'estoque', {...r, inicial: a === null ? '' : a}, id, row => {
+    if (vigiado(r) && !vigiado({tipo: row.tipo, item: row.item})) return 'Este item é do kit: o tipo deve continuar "kit" e o nome deve continuar começando com "Quadros" ou "Caixa".';
+    if (row.inicial !== '') {   // o que se digita é a quantidade de agora; o banco guarda o estoque inicial
+      const n = +row.inicial - delta;
+      if (n < 0) return `Com as entradas e vendas já lançadas, o mínimo possível aqui é ${delta}.`;
+      row.inicial = String(n);
+    }
+    return '';
+  });
+};
+function excluir(t, id){
+  const r = achar(t, id); if (!r) return;
+  if (t === 'estoque' && db.entradas.some(x => x.item === r.item)) return toast('Este item tem entradas lançadas. Exclua primeiro as entradas dele.');
+  const kit = t === 'estoque' && r.tipo !== 'revenda', d = document.createElement('dialog');
+  d.className = 'estreito';
+  d.innerHTML = `<h3>Excluir ${t === 'estoque' ? 'item' : 'entrada'}?</h3><p>${esc(t === 'estoque' ? r.item : `${r.qtd} × ${r.item} · ${String(r.data).slice(8)}/${String(r.data).slice(5,7)}`)}</p>`
+    + (kit ? `<p class="mu">Este item entra no custo de cada quadro. Ao excluir, o custo e o lucro dos quadros já vendidos (inclusive de meses passados) são recalculados sem ele.</p>` : '')
+    + `<p class="mu">Não há como desfazer pelo painel. A exclusão fica registrada no histórico do banco.</p>
+    <div><button type="button" class="g" id="cx">Cancelar</button><button type="button" class="del" id="ok">Excluir</button></div><p class="low" id="er"></p>`;
+  document.body.append(d); d.showModal(); d.onclose = () => d.remove();
+  d.querySelector('#cx').onclick = () => d.close();
+  d.querySelector('#ok').onclick = async () => {
+    const btn = d.querySelector('#ok'); if (btn.disabled) return;
+    btn.disabled = true; btn.textContent = 'Excluindo…'; d.querySelector('#er').textContent = '';
+    try { await del(t, id, r.versao); d.close(); }
+    catch (e) {
+      if (e.conflito) { d.close(); toast(e.message); return; }
+      btn.disabled = false; btn.textContent = 'Excluir'; d.querySelector('#er').textContent = e.message || 'Não foi possível excluir.';
+    }
+  };
+}
 const editaEntrada = id => { const r = achar('entradas', id); if (r) modal('Editar entrada', CAMPOS_ENTRADA(), 'entradas', r, id); };
 const editaGasto = id => { const r = achar('gastos', id); if (r) modal('Editar gasto', CAMPOS_GASTO, 'gastos', r, id); };
 const novaEntrada = () => modal('Entrada de estoque', CAMPOS_ENTRADA(), 'entradas');
 const novoGasto = () => modal('Novo gasto', CAMPOS_GASTO, 'gastos');
 const entradasTab = () => `<h3>Entradas lançadas</h3><div class="card scroll"><table>
   <tr><th>Data</th><th>Item</th><th class="r">Qtd</th><th class="r">Valor</th><th></th></tr>
-  ${db.entradas.slice().reverse().map(x => `<tr><td>${String(x.data).slice(8)}/${String(x.data).slice(5,7)}</td><td>${esc(x.item)}</td><td class="r">${x.qtd}</td><td class="r">${R(x.valor)}</td><td class="r"><button class="p g" onclick="editaEntrada('${x.id}')">Editar</button></td></tr>`).join('') || '<tr><td colspan="5" class="mu">Nenhuma entrada lançada.</td></tr>'}</table></div>`;
-const consumo = e => db.vendas.filter(v => v.produto === 'Quadro' ? e.tipo === 'kit' : v.produto === e.item).length;
+  ${db.entradas.slice().reverse().map(x => `<tr><td>${String(x.data).slice(8)}/${String(x.data).slice(5,7)}</td><td>${esc(x.item)}</td><td class="r">${x.qtd}</td><td class="r">${R(x.valor)}</td><td class="r"><button class="p g" onclick="editaEntrada('${x.id}')">Editar</button> <button class="p g" onclick="excluir('entradas','${x.id}')">Excluir</button></td></tr>`).join('') || '<tr><td colspan="5" class="mu">Nenhuma entrada lançada.</td></tr>'}</table></div>`;
+const consumo = e => vigiado(e) ? db.vendas.filter(v => v.produto === 'Quadro').length : 0;   // só a venda mexe no estoque: 1 quadro vendido = -1 Quadros e -1 Caixa
 const atual = e => (e.inicial === '' || e.inicial == null) ? null :
   +e.inicial + db.entradas.filter(x => x.item === e.item).reduce((s,x) => s + +x.qtd, 0) - consumo(e);
 const custoDe = p => p === 'Quadro'
@@ -425,11 +506,11 @@ function valida(row){
   if (row.freteGratis === 'Sim' && !(+row.frete > 0)) return 'Informe o valor pago do frete.';
   return '';
 }
-function modal(titulo, campos, t, vals, id){
+function modal(titulo, campos, t, vals, id, ajusta){
   const d = document.createElement('dialog'), novoId = id ? null : uuid(), versao = vals ? vals.versao : null;
   d.innerHTML = `<h3>${esc(titulo)}</h3><div class="fg">` + campos.map(([n,l,tp,o,dep]) =>
     `<label${n==='obs'||n==='desc'?' class="w"':''}${dep ? ` data-dep='${JSON.stringify(dep)}'` : ''}>${l}` + (o ? `<select name="${n}">${o.map(x => `<option${vals && vals[n] == x ? ' selected' : ''}>${esc(x)}</option>`).join('')}</select>`
-      : `<input name="${n}" type="${tp||'text'}" ${tp==='number'?'step="any" min="0"':''} value="${esc(vals ? (vals[n] ?? '') : n==='data' ? hoje() : n==='incidente' ? '0' : '')}" ${vals && n==='item' ? 'readonly' : ''}>`) + `</label>`).join('')
+      : `<input name="${n}" type="${tp||'text'}" ${tp==='number'?'step="any" min="0"':''} value="${esc(vals ? (vals[n] ?? '') : n==='data' ? hoje() : n==='incidente' ? '0' : '')}" >`) + `</label>`).join('')
     + `</div><div><button type="button" class="g" id="cx">Cancelar</button><button type="button" id="ok">Salvar</button></div><p class="low" id="er"></p>`;
   document.body.append(d); d.showModal();
   d.onclose = () => d.remove();
@@ -445,11 +526,12 @@ function modal(titulo, campos, t, vals, id){
     er.textContent = '';
     const row = {};
     d.querySelectorAll('input:not(:disabled),select:not(:disabled)').forEach(i => row[i.name] = i.value.trim());
-    const msg = valida(row); if (msg) { er.textContent = msg; return; }
+    const msg = valida(row) || (ajusta ? ajusta(row) : ''); if (msg) { er.textContent = msg; return; }
     btn.disabled = true; btn.textContent = 'Salvando…';
     try {
       if (id) await edit(t, id, row, versao); else await add(t, row, novoId);
       d.close();
+      if (id && t === 'estoque' && row.item !== vals.item) sincroniza();   // renomear altera também as entradas no banco
       if (!id && t === 'vendas' && row.produto === 'Quadro') avisoEstoque();
     } catch (e) {
       btn.disabled = false; btn.textContent = 'Salvar';
@@ -458,7 +540,7 @@ function modal(titulo, campos, t, vals, id){
     }
   };
 }
-const TEMAS_Q = ['Jogos','Filmes','Séries','Anime'];
+const TEMAS_Q = ['Jogos','Filmes','Séries','Anime','Personalizado'];
 const TIPOS_3D = ['Chaveiro','Action Figure','Porta lápis','Suporte de controle','Suporte de Headset'];
 const novaVenda = () => modal('Nova venda', [['data','Data','date'],['canal','Canal',0,CANAIS],
   ['produto','Produto',0,['Quadro','Impressões 3D']],
@@ -493,10 +575,10 @@ function grafico(){
     <span class="mu"><span style="color:var(--ok)">■</span> Lucro &nbsp; <span style="color:var(--warn)">■</span> Mês no prejuízo</span></div>
     <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block"><line x1="0" x2="${W}" y1="${base}" y2="${base}" style="stroke:var(--line)"/>${barras}</svg></div>`;
 }
-function calc(){
-  const vs = db.vendas.filter(doMes), gs = db.gastos.filter(doMes);
+function calc(m = mes){
+  const f = r => String(r.data).slice(0,7) === m, vs = db.vendas.filter(f), gs = db.gastos.filter(f), gi = gs.filter(g => g.categoria === 'Incidente');
   const fat = sum(vs, v => v.valor), custo = sum(vs, v => custoDe(v.produto)), frete = sum(vs, v => v.frete),
-        inc = sum(vs, v => v.incidente), mkt = sum(gs, g => g.valor), gasto = custo + frete + inc + mkt;
+        inc = sum(vs, v => v.incidente) + sum(gi, g => g.valor), mkt = sum(gs, g => g.valor) - sum(gi, g => g.valor), gasto = custo + frete + inc + mkt;
   return {vs, fat, custo, frete, inc, mkt, gasto, lucro: fat - gasto};
 }
 function rosca(c){
@@ -509,6 +591,18 @@ function rosca(c){
     <text x="90" y="90" text-anchor="middle" style="fill:var(--tx);font-size:26px;font-weight:700">${pct}</text>
     <text x="90" y="108" text-anchor="middle" style="fill:var(--mu);font-size:10px">gastos / faturamento</text></svg>`;
 }
+let temaTodos = false;
+function temasCard(c){
+  const vs = (temaTodos ? db.vendas : c.vs).filter(v => v.produto === 'Quadro'), cont = {};
+  TEMAS_Q.forEach(t => { cont[t] = 0; });
+  vs.forEach(v => { const t = v.categoria || 'Sem tema'; cont[t] = (cont[t] || 0) + 1; });
+  const l = Object.entries(cont).sort((a, b) => b[1] - a[1]), tot = vs.length, max = l[0][1];
+  const min = l[l.length - 1][1], nomes = n => l.filter(x => x[1] === n).map(x => esc(x[0])).join(', ');   // em caso de empate, lista todos
+  const topo = tot ? `<div class="mu">Mais vendido: <b class="ok">${nomes(max)}</b> (${max}) · Menos vendido: <b>${nomes(min)}</b> (${min})</div>` : '';
+  return `<div class="card" id="temas"><div class="bar"><h3>Quadros vendidos por tema</h3><div>
+      <button class="p${temaTodos ? ' g' : ''}" onclick="temaTodos=false;render()">Mês</button> <button class="p${temaTodos ? '' : ' g'}" onclick="temaTodos=true;render()">Todo o período</button></div></div>
+    ${topo}${tot ? l.map(([t, n]) => `<div class="tm"><span>${esc(t)}</span><span class="trk"><i style="width:${max ? n / max * 100 : 0}%"></i></span><b>${n} <span class="mu">${Math.round(n / tot * 100)}%</span></b></div>`).join('') : `<p class="mu">Nenhum quadro vendido ${temaTodos ? 'até agora' : 'neste mês'}.</p>`}</div>`;
+}
 function resumo(){
   const c = calc(), q = c.vs.filter(v => v.produto === 'Quadro').length;
   const item = (cor, nome, v) => `<div class="li"><span class="dot" style="background:var(${cor})"></span><div><div class="mu">${nome}</div><div class="n2">${R(v)}</div></div></div>`;
@@ -519,7 +613,25 @@ function resumo(){
   <div class="mid"><div class="card"><h3>Faturamento x gastos</h3><div class="rw">${rosca(c)}<div class="leg">${item('--ok', 'Faturamento', c.fat)}${item('--tx', 'Gastos', c.gasto)}
       <div class="sub">${[['Produtos', c.custo], ['Frete', c.frete], ['Incidentes', c.inc], ['Marketing', c.mkt]].map(([n, v]) => `<div><div class="mu">${n}</div><b>${R(v)}</b></div>`).join('')}</div></div></div></div>
     <div class="col"><div class="card"><div class="mu">Lucro Marcos</div><div class="big${c.lucro < 0 ? ' neg' : c.lucro > 0 ? ' pos' : ''}">${R(c.lucro / 2)}</div></div>
-      <div class="card"><div class="mu">Lucro Henrique</div><div class="big${c.lucro < 0 ? ' neg' : c.lucro > 0 ? ' pos' : ''}">${R(c.lucro / 2)}</div></div></div></div>`;
+      <div class="card"><div class="mu">Lucro Henrique</div><div class="big${c.lucro < 0 ? ' neg' : c.lucro > 0 ? ' pos' : ''}">${R(c.lucro / 2)}</div></div></div></div>${temasCard(c)}`;
+}
+const mesAnt = m => { const [a, b] = m.split('-').map(Number), d = new Date(a, b - 2, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+const nomeMes = m => { const [a, b] = m.split('-').map(Number), n = new Date(a, b - 1, 1).toLocaleDateString('pt-BR', {month: 'long', year: 'numeric'}); return n[0].toUpperCase() + n.slice(1); };
+function variacao(atual, ant, altaEhBoa){
+  if (!ant) return '<span class="mu">sem base no mês passado</span>';
+  const p = Math.round((atual - ant) / Math.abs(ant) * 100);
+  if (!p) return '<span class="mu">= igual ao mês passado</span>';
+  return `<span class="${(p > 0) === altaEhBoa ? 'ok' : 'low'}">${p > 0 ? '▲' : '▼'} ${Math.abs(p)}%</span> <span class="mu">vs mês passado</span>`;
+}
+function comparativoTab(){
+  const m1 = hoje().slice(0, 7), m0 = mesAnt(m1), a = calc(m1), b = calc(m0);
+  const cl = v => v < 0 ? ' neg' : v > 0 ? ' pos' : '';
+  const card = (nome, v, cls, extra) => `<div class="card"><div class="mu">${nome}</div><div class="big${cls}">${R(v)}</div>${extra ? `<div class="dl">${extra}</div>` : ''}</div>`;
+  return `<h3>${nomeMes(m1)} <span class="mu">· mês em andamento</span></h3><div class="g3">
+      ${card('Gasto', a.gasto, '', variacao(a.gasto, b.gasto, false))}${card('Arrecadado', a.fat, a.fat > 0 ? ' pos' : '', variacao(a.fat, b.fat, true))}${card('Líquido', a.lucro, cl(a.lucro), variacao(a.lucro, b.lucro, true))}</div>
+    <h3 style="margin-top:18px">${nomeMes(m0)}</h3><div class="g3">
+      ${card('Gasto', b.gasto, '')}${card('Arrecadado', b.fat, b.fat > 0 ? ' pos' : '')}${card('Líquido', b.lucro, cl(b.lucro))}</div>
+    <p class="mu">Gasto = custo dos produtos + frete + incidentes + marketing e outros gastos. Arrecadado = valor das vendas. Líquido = arrecadado menos gasto.</p>`;
 }
 function rail(){
   const c = calc(), baixo = db.estoque.filter(e => atual(e) !== null && atual(e) <= 2).sort((a, b) => atual(a) - atual(b));
@@ -538,8 +650,8 @@ function estoqueTab(){
   return `<div class="bar"><h3>Estoque</h3><div><button class="p g" onclick="novoItem()">+ Novo item</button> <button class="p" onclick="novaEntrada()">+ Entrada de estoque</button></div></div><div class="card scroll"><table>
     <tr><th>Item</th><th>Tipo</th><th class="r">Custo</th><th class="r">Em estoque</th><th></th></tr>
     ${db.estoque.map(e => { const a = atual(e); return `<tr><td>${esc(e.item)}</td><td class="mu">${e.tipo === 'kit' ? 'Kit do quadro' : e.tipo === 'fixo' ? 'Custo por quadro' : 'Revenda'}</td>
-      <td class="r">${e.custo === '' ? '–' : R(e.custo)}</td><td class="r ${a !== null && a <= 2 ? 'low' : ''}">${a === null ? '–' : a}</td><td class="r"><button class="p g" onclick="editaItem('${e.id}')">Editar</button></td></tr>`; }).join('')}</table>
-    <p class="mu">Cada quadro vendido baixa 1 de cada item do kit. O plástico bolha entra só no custo.</p></div>${entradasTab()}`;
+      <td class="r">${e.custo === '' ? '–' : R(e.custo)}</td><td class="r ${a !== null && a <= 2 ? 'low' : ''}">${a === null ? '–' : a}</td><td class="r"><button class="p g" onclick="editaItem('${e.id}')">Editar</button> <button class="p g" onclick="excluir('estoque','${e.id}')">Excluir</button></td></tr>`; }).join('')}</table>
+    <p class="mu">Cada quadro vendido baixa 1 Quadro e 1 Caixa do estoque. Impressão e plástico bolha entram só no custo.</p></div>${entradasTab()}`;
 }
 function gastosTab(){
   const gs = db.gastos.filter(doMes).slice().reverse();
@@ -547,13 +659,13 @@ function gastosTab(){
     <tr><th>Data</th><th>Categoria</th><th>Descrição</th><th class="r">Valor</th><th></th></tr>
     ${gs.map(g => `<tr><td>${String(g.data).slice(8)}/${String(g.data).slice(5,7)}</td><td>${esc(g.categoria)}</td><td>${esc(g.desc)}</td><td class="r">${R(g.valor)}</td><td class="r"><button class="p g" onclick="editaGasto('${g.id}')">Editar</button></td></tr>`).join('') || '<tr><td colspan="5" class="mu">Nenhum gasto neste mês.</td></tr>'}</table></div>`;
 }
-const TABS = {resumo:['Resumo',resumo], vendas:['Vendas',vendasTab], estoque:['Estoque',estoqueTab], gastos:['Gastos',gastosTab]};
+const TABS = {resumo:['Resumo',resumo], vendas:['Vendas',vendasTab], estoque:['Estoque',estoqueTab], gastos:['Gastos',gastosTab], comparativo:['Comparativo',comparativoTab]};
 function render(){
   $('#nav').innerHTML = Object.entries(TABS).map(([k,[l]]) => `<button class="${k===tab?'on':''}" onclick="tab='${k}';render()">${l}</button>`).join('');
   const pronto = est.carregado;   // nunca mostra painel zerado enquanto os dados não chegaram
   $('#app').innerHTML = pronto ? TABS[tab][1]() : `<div class="card mu">${est.estado === 'off' ? 'Sem conexão. Tentando de novo…' : 'Carregando dados…'}</div>`;
   $('#rail').innerHTML = pronto ? rail() : '';
-  $('#ttl').textContent = TABS[tab][0];
+  $('#ttl').textContent = TABS[tab][0]; $('#mes').parentElement.hidden = tab === 'comparativo';   // o comparativo sempre usa o mês atual e o passado
   rodape();
 }
 
