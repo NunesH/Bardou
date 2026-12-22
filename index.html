@@ -65,7 +65,7 @@ dialog .av{justify-content:space-between;margin:0;padding:10px 0;border-bottom:1
 
 [hidden]{display:none!important}
 .shell{padding-bottom:72px}
-@media(max-width:760px){.shell{padding-bottom:132px}}
+@media(max-width:760px){.shell{padding-bottom:132px}#rusr{display:none}#rodape .rr{gap:2px 14px}}
 dialog.estreito{width:min(420px,92vw)}
 .login{min-height:100vh;display:grid;place-items:center;padding:20px}
 .login .box{width:min(400px,100%);background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px}
@@ -90,6 +90,8 @@ dialog button.del{background:var(--neg);color:#F8F7F1}dialog p{margin:8px 0}
 .trk{height:10px;background:var(--line);border-radius:999px;overflow:hidden}.trk i{display:block;height:100%;background:var(--ok);border-radius:999px}
 .tm b{font-weight:700;text-align:right;min-width:70px}
 #temas{margin-top:14px}
+#lp{margin-bottom:6px}.lou{text-align:center;margin:12px 0 10px!important}
+dialog label.ck{display:flex;gap:10px;align-items:center;margin:12px 0}dialog .ck input{width:auto}
 </style>
 </head>
 <body>
@@ -97,6 +99,8 @@ dialog button.del{background:var(--neg);color:#F8F7F1}dialog p{margin:8px 0}
   <div class="box">
     <h1>Controle de Quadros</h1>
     <p class="mu">Acesso restrito aos sócios.</p>
+    <button class="p g" id="lp" type="button" hidden>Entrar com Face ID</button>
+    <p class="mu lou" id="lou" hidden>ou com e-mail e senha</p>
     <form id="fl">
       <label>E-mail<input id="le" type="email" autocomplete="username" required></label>
       <label>Senha<input id="ls" type="password" autocomplete="current-password" required></label>
@@ -118,6 +122,7 @@ dialog button.del{background:var(--neg);color:#F8F7F1}dialog p{margin:8px 0}
   <div class="rr"><span id="rusr"></span>
     <button class="lnk" onclick="sincroniza(true)">Atualizar</button>
     <button class="lnk" onclick="backup()">Backup</button>
+    <button class="lnk nuv" onclick="faceId()">Face ID</button>
     <button class="lnk nuv" onclick="trocaSenha()">Trocar senha</button>
     <button class="lnk nuv" onclick="sair()">Sair</button></div>
 </footer>
@@ -155,11 +160,11 @@ let db = vazio(), tab = 'resumo', mes = hoje().slice(0,7);
 // ===== Campos do painel <-> colunas do banco =====
 const COLS = {
   estoque:  ['item','tipo','custo','inicial'],
-  vendas:   ['data','canal','produto','categoria','valor','freteGratis','regiao','frete','incidente','obs'],
+  vendas:   ['data','canal','produto','categoria','valor','freteGratis','regiao','frete','incidente','obs','taxas'],
   gastos:   ['data','categoria','desc','valor'],
   entradas: ['data','item','qtd','valor']
 };
-const NUMS = {estoque:['custo','inicial'], vendas:['valor','frete','incidente'], gastos:['valor'], entradas:['qtd','valor']};
+const NUMS = {estoque:['custo','inicial'], vendas:['valor','frete','incidente','taxas'], gastos:['valor'], entradas:['qtd','valor']};
 const COL_BD = {freteGratis:'frete_gratis', desc:'descricao'};
 function toDb(t, row){
   const o = {};
@@ -169,12 +174,16 @@ function toDb(t, row){
     if (v !== null && NUMS[t].includes(k)) v = Number(v);
     o[COL_BD[k] || k] = v;
   }
-  if (t === 'vendas') { o.frete = o.frete ?? 0; o.incidente = o.incidente ?? 0; o.frete_gratis = o.frete_gratis ?? 'Não'; }
+  if (t === 'vendas') {
+    o.frete = o.frete ?? 0; o.incidente = o.incidente ?? 0; o.frete_gratis = o.frete_gratis ?? 'Não';
+    if (!(o.taxas > 0)) delete o.taxas;   // sem taxa, nem manda a coluna: vendas comuns continuam gravando mesmo antes da atualização do banco
+  }
   return o;
 }
 function fromDb(t, r){
   const o = {id: r.id, versao: r.versao, updated_at: ts(r.updated_at), updated_by: r.updated_by};
   for (const k of COLS[t]) { const v = r[COL_BD[k] || k]; o[k] = v === null || v === undefined ? '' : v; }
+  if (t === 'vendas') o.taxas = Number(r.taxas) || 0;
   return o;
 }
 
@@ -189,6 +198,7 @@ function erroDe(e){
   if (code === 'PGRST301' || code === 'PGRST303' || /JWT/i.test(msg)) return new Aviso('Sua sessão expirou. Entre novamente.', {precisaLogin: true});
   if (!code) return new Aviso('Sem conexão com o servidor. Nada foi salvo.', {rede: true});
   if (code === '42501') return new Aviso('Sem permissão para gravar. Confira se o seu e-mail está na lista de membros.');
+  if (code === 'PGRST204' && /taxas/.test(msg)) return new Aviso('O banco ainda não tem a coluna de taxas. Rode o arquivo atualizacao-03-taxas.sql no Supabase e tente de novo.');
   if (code === '23514') return new Aviso('O banco recusou algum valor. Confira os números e os campos obrigatórios.');
   if (code === '23503') return new Aviso('O item informado não existe no estoque.');
   if (code === '23505') return new Aviso('Já existe um item com esse nome.');
@@ -286,7 +296,7 @@ const LocalStore = {
   _norm(t, row){
     const o = {};
     for (const k of COLS[t]) { const v = row[k]; o[k] = (v === undefined || v === null || v === '') ? '' : NUMS[t].includes(k) ? Number(v) : v; }
-    if (t === 'vendas') { o.frete = o.frete === '' ? 0 : o.frete; o.incidente = o.incidente === '' ? 0 : o.incidente; o.freteGratis = o.freteGratis || 'Não'; }
+    if (t === 'vendas') { o.frete = o.frete === '' ? 0 : o.frete; o.incidente = o.incidente === '' ? 0 : o.incidente; o.freteGratis = o.freteGratis || 'Não'; o.taxas = Number(o.taxas) || 0; }
     return o;
   },
   async load(){ const d = this._ler(); this._gravar(d); return d; },
@@ -519,6 +529,17 @@ function modal(titulo, campos, t, vals, id, ajusta){
     l.hidden = !show; l.querySelectorAll('input,select').forEach(i => i.disabled = !show);
   });
   d.addEventListener('change', sync); sync();
+  if (t === 'vendas' && !id) {   // prévia das taxas do Mercado Livre enquanto digita
+    d.querySelector('.fg').insertAdjacentHTML('afterend', '<p class="mu" id="tx" hidden></p>');
+    const campo = n => d.querySelector(`[name="${n}"]`), rotulo = campo('valor').parentNode.firstChild;
+    const prev = () => {
+      const r = {canal: campo('canal').value, produto: campo('produto').value, valor: campo('valor').value}, tx = taxaML(r), ml = r.canal === 'Mercado Livre' && r.produto === 'Quadro';
+      rotulo.textContent = ml ? 'Preço do anúncio (R$)' : 'Valor recebido (R$)';
+      const p = d.querySelector('#tx'); p.hidden = !ml;
+      p.textContent = !ml ? '' : tx ? `Taxas do Mercado Livre: ${R(tx - ML.envio)} (${String(ML.pct).replace('.', ',')}%) + envio ${R(ML.envio)} = ${R(tx)}. Você recebe ${R(+r.valor - tx)}.` : `Taxas do Mercado Livre: ${String(ML.pct).replace('.', ',')}% do preço + envio de ${R(ML.envio)}, descontados automaticamente.`;
+    };
+    d.addEventListener('input', prev); d.addEventListener('change', prev); prev();
+  }
   d.querySelector('#cx').onclick = () => d.close();
   d.querySelector('#ok').onclick = async () => {
     const btn = d.querySelector('#ok'), er = d.querySelector('#er');
@@ -527,6 +548,7 @@ function modal(titulo, campos, t, vals, id, ajusta){
     const row = {};
     d.querySelectorAll('input:not(:disabled),select:not(:disabled)').forEach(i => row[i.name] = i.value.trim());
     const msg = valida(row) || (ajusta ? ajusta(row) : ''); if (msg) { er.textContent = msg; return; }
+    if (t === 'vendas' && !id) row.taxas = taxaML(row);   // grava a taxa junto com a venda
     btn.disabled = true; btn.textContent = 'Salvando…';
     try {
       if (id) await edit(t, id, row, versao); else await add(t, row, novoId);
@@ -540,6 +562,14 @@ function modal(titulo, campos, t, vals, id, ajusta){
     }
   };
 }
+// Taxas do Mercado Livre, só para QUADRO vendido no Mercado Livre (anúncio Premium + envio pelo Mercado Livre com frete grátis).
+// O valor é calculado na hora da venda e fica gravado nela: se as taxas mudarem no futuro, as vendas antigas não são alteradas.
+const ML = {pct: 16.5, envio: 14.75};
+const taxaML = r => {
+  if (!(r.canal === 'Mercado Livre' && r.produto === 'Quadro' && +r.valor > 0)) return 0;
+  return (Math.round(Math.round(+r.valor * 100) * ML.pct / 100) + Math.round(ML.envio * 100)) / 100;
+};
+const liq = v => (+v.valor || 0) - (+v.taxas || 0);   // o que realmente entra: preço do anúncio menos as taxas
 const TEMAS_Q = ['Jogos','Filmes','Séries','Anime','Personalizado'];
 const TIPOS_3D = ['Chaveiro','Action Figure','Porta lápis','Suporte de controle','Suporte de Headset'];
 const novaVenda = () => modal('Nova venda', [['data','Data','date'],['canal','Canal',0,CANAIS],
@@ -557,7 +587,7 @@ function grafico(){
   const lucros = M.map((_, i) => {
     const m = `${ano}-${String(i+1).padStart(2,'0')}`, f = r => String(r.data).slice(0,7) === m;
     const vs = db.vendas.filter(f), gs = db.gastos.filter(f);
-    return sum(vs, v => v.valor) - sum(vs, v => custoDe(v.produto)) - sum(vs, v => v.frete) - sum(vs, v => v.incidente) - sum(gs, g => g.valor);
+    return sum(vs, liq) - sum(vs, v => custoDe(v.produto)) - sum(vs, v => v.frete) - sum(vs, v => v.incidente) - sum(gs, g => g.valor);
   });
   const W = 720, H = 240, T = 24, B = 30, ih = H - T - B, base = T + ih, gw = W / 12, bw = Math.min(34, gw - 16);
   const max = Math.max(0, ...lucros);
@@ -577,9 +607,9 @@ function grafico(){
 }
 function calc(m = mes){
   const f = r => String(r.data).slice(0,7) === m, vs = db.vendas.filter(f), gs = db.gastos.filter(f), gi = gs.filter(g => g.categoria === 'Incidente');
-  const fat = sum(vs, v => v.valor), custo = sum(vs, v => custoDe(v.produto)), frete = sum(vs, v => v.frete),
+  const fat = sum(vs, liq), taxas = sum(vs, v => v.taxas), custo = sum(vs, v => custoDe(v.produto)), frete = sum(vs, v => v.frete),
         inc = sum(vs, v => v.incidente) + sum(gi, g => g.valor), mkt = sum(gs, g => g.valor) - sum(gi, g => g.valor), gasto = custo + frete + inc + mkt;
-  return {vs, fat, custo, frete, inc, mkt, gasto, lucro: fat - gasto};
+  return {vs, fat, taxas, custo, frete, inc, mkt, gasto, lucro: fat - gasto};
 }
 function rosca(c){
   const tot = c.fat + c.gasto, r = 70, L = 2 * Math.PI * r, a = tot ? c.fat / tot * L : 0, g = tot ? c.gasto / tot * L : 0;
@@ -608,7 +638,7 @@ function resumo(){
   const item = (cor, nome, v) => `<div class="li"><span class="dot" style="background:var(${cor})"></span><div><div class="mu">${nome}</div><div class="n2">${R(v)}</div></div></div>`;
   return `<div class="g3">
     <div class="card"><div class="mu">Lucro líquido do mês</div><div class="big${c.lucro < 0 ? ' neg' : c.lucro > 0 ? ' pos' : ''}">${R(c.lucro)}</div></div>
-    <div class="card"><div class="mu">Faturamento</div><div class="big${c.fat > 0 ? ' pos' : ''}">${R(c.fat)}</div><div class="mu">${c.vs.length} vendas · ${q} quadros · ${c.vs.length - q} impressões 3D</div></div>
+    <div class="card"><div class="mu">Faturamento</div><div class="big${c.fat > 0 ? ' pos' : ''}">${R(c.fat)}</div><div class="mu">${c.vs.length} vendas · ${q} quadros · ${c.vs.length - q} impressões 3D</div>${c.taxas > 0 ? `<div class="mu">já sem ${R(c.taxas)} de taxas do Mercado Livre</div>` : ''}</div>
     <div class="card"><div class="mu">Gastos</div><div class="big">${R(c.gasto)}</div></div></div>
   <div class="mid"><div class="card"><h3>Faturamento x gastos</h3><div class="rw">${rosca(c)}<div class="leg">${item('--ok', 'Faturamento', c.fat)}${item('--tx', 'Gastos', c.gasto)}
       <div class="sub">${[['Produtos', c.custo], ['Frete', c.frete], ['Incidentes', c.inc], ['Marketing', c.mkt]].map(([n, v]) => `<div><div class="mu">${n}</div><b>${R(v)}</b></div>`).join('')}</div></div></div></div>
@@ -637,14 +667,14 @@ function rail(){
   const c = calc(), baixo = db.estoque.filter(e => atual(e) !== null && atual(e) <= 2).sort((a, b) => atual(a) - atual(b));
   return `<h3>Estoque baixo</h3>${baixo.length ? `<table>${baixo.map(e => `<tr><td>${esc(e.item)}</td><td class="r"><span class="tag">${atual(e) <= 0 ? 'Esgotado' : atual(e) + ' un.'}</span></td></tr>`).join('')}</table>` : '<div class="ok">Tudo em dia, nada acabando.</div>'}
   <hr class="sep"><h3>Vendas por canal</h3><table>${CANAIS.map(n => { const x = c.vs.filter(v => v.canal === n);
-    return `<tr><td>${n}</td><td class="r">${x.length}</td><td class="r">${R(sum(x, v => v.valor))}</td></tr>`; }).join('')}</table>`;
+    return `<tr><td>${n}</td><td class="r">${x.length}</td><td class="r">${R(sum(x, liq))}</td></tr>`; }).join('')}</table>`;
 }
 function vendasTab(){
   const vs = db.vendas.filter(doMes).slice().reverse();
   return `<div class="bar"><h3>Vendas do mês</h3><button class="p" onclick="novaVenda()">+ Nova venda</button></div><div class="card scroll"><table>
     <tr><th>Data</th><th>Canal</th><th>Produto</th><th class="r">Valor</th><th class="r">Lucro</th></tr>
-    ${vs.map(v => `<tr><td>${String(v.data).slice(8)}/${String(v.data).slice(5,7)}</td><td>${esc(v.canal)}</td><td>${esc(v.produto)}${v.categoria ? ' · ' + esc(v.categoria) : ''}</td><td class="r">${R(v.valor)}</td>
-      <td class="r ${v.valor - custoDe(v.produto) - (+v.frete||0) - (+v.incidente||0) < 0 ? 'low' : ''}">${R(v.valor - custoDe(v.produto) - (+v.frete||0) - (+v.incidente||0))}</td></tr>`).join('') || '<tr><td colspan="5" class="mu">Nenhuma venda neste mês. Registre a primeira.</td></tr>'}</table></div>`;
+    ${vs.map(v => `<tr><td>${String(v.data).slice(8)}/${String(v.data).slice(5,7)}</td><td>${esc(v.canal)}</td><td>${esc(v.produto)}${v.categoria ? ' · ' + esc(v.categoria) : ''}</td><td class="r">${R(v.valor)}${v.taxas > 0 ? `<div class="mu">− ${R(v.taxas)} de taxas</div>` : ''}</td>
+      <td class="r ${liq(v) - custoDe(v.produto) - (+v.frete||0) - (+v.incidente||0) < 0 ? 'low' : ''}">${R(liq(v) - custoDe(v.produto) - (+v.frete||0) - (+v.incidente||0))}</td></tr>`).join('') || '<tr><td colspan="5" class="mu">Nenhuma venda neste mês. Registre a primeira.</td></tr>'}</table></div>`;
 }
 function estoqueTab(){
   return `<div class="bar"><h3>Estoque</h3><div><button class="p g" onclick="novoItem()">+ Novo item</button> <button class="p" onclick="novaEntrada()">+ Entrada de estoque</button></div></div><div class="card scroll"><table>
@@ -673,7 +703,8 @@ function render(){
 function mostraLogin(msg, fatal){
   $('#shell').hidden = true; $('#rodape').hidden = true; $('#login').hidden = false;
   $('#fl').hidden = !!fatal; $('#lerr').textContent = msg || '';
-  if (!fatal) setTimeout(() => $('#le').focus(), 0);
+  const pk = !fatal && temPasskey(); $('#lp').hidden = !pk; $('#lou').hidden = !pk; $('#lp').className = faceOn() ? 'p' : 'p g';
+  if (!fatal && !faceOn()) setTimeout(() => $('#le').focus(), 0);   // com Face ID ligado, não abre o teclado à toa
 }
 function mostraApp(){ $('#login').hidden = true; $('#shell').hidden = false; $('#rodape').hidden = false; }
 async function iniciar(){
@@ -691,6 +722,59 @@ async function entrar(e){
     else $('#ls').value = '';
   } catch (x) { er.textContent = 'Sem conexão com o servidor.'; }
   b.disabled = false; b.textContent = 'Entrar';
+}
+// ===== Face ID (passkey do Supabase, beta) =====
+const FACE = 'cq_faceid';   // '1' = pedir Face ID toda vez que o painel abrir neste aparelho
+const faceOn = () => { try { return localStorage.getItem(FACE) === '1'; } catch (e) { return false; } };
+const faceSet = v => { try { localStorage.setItem(FACE, v ? '1' : '0'); } catch (e) {} };
+const temPasskey = () => NUVEM && !!window.PublicKeyCredential && !!client && !!client.auth && typeof client.auth.registerPasskey === 'function';
+function msgPasskey(e){
+  const m = `${(e && e.name) || ''} ${(e && (e.code || e.message)) || ''}`;
+  if (/NotAllowed|cancel|abort/i.test(m)) return 'Face ID cancelado. Tente de novo ou entre com a senha.';
+  if (/fetch|network/i.test(m)) return 'Sem conexão com o servidor.';
+  if (/not.?found/i.test(m)) return 'Este aparelho ainda não tem Face ID cadastrado. Entre com a senha e cadastre em "Face ID", no rodapé.';
+  if (/disabled|not.?enabled|not.?allowed.*project|unsupported|404|405/i.test(m)) return 'O Face ID (passkey) ainda não está ativado no Supabase deste projeto. Veja o LEIA-ME.';
+  return 'Não foi possível usar o Face ID' + (e && e.message ? ': ' + e.message : '') + '. Entre com a senha.';
+}
+async function entrarFaceId(){
+  const b = $('#lp'), er = $('#lerr'); er.textContent = ''; b.disabled = true;
+  try { const {error} = await client.auth.signInWithPasskey(); if (error) er.textContent = msgPasskey(error); }
+  catch (x) { er.textContent = msgPasskey(x); }
+  b.disabled = false;
+}
+async function faceId(){
+  if (!temPasskey()) return toast('Este navegador não oferece Face ID (passkey).');
+  const d = document.createElement('dialog'); d.className = 'estreito';
+  d.innerHTML = `<h3>Face ID neste painel</h3><p class="mu">Cadastre este aparelho para entrar com Face ID, Touch ID ou o PIN do aparelho, sem digitar a senha.</p>
+    <div id="pl" class="mu" style="display:block">Carregando…</div>
+    <label class="ck"><input type="checkbox" id="fx"> Pedir Face ID sempre que abrir o painel neste aparelho</label>
+    <div><button type="button" class="g" id="cx">Fechar</button><button type="button" id="rg">Cadastrar este aparelho</button></div><p class="low" id="er"></p>`;
+  document.body.append(d); d.showModal(); d.onclose = () => d.remove();
+  const pl = d.querySelector('#pl'), er = d.querySelector('#er'), fx = d.querySelector('#fx'), rg = d.querySelector('#rg');
+  fx.checked = faceOn(); fx.onchange = () => faceSet(fx.checked);
+  d.querySelector('#cx').onclick = () => d.close();
+  let qtd = 0;
+  const lista = async () => {
+    const {data, error} = await client.auth.passkey.list();
+    if (error) { pl.textContent = ''; er.textContent = msgPasskey(error); return; }
+    qtd = data.length;
+    pl.innerHTML = data.length ? data.map(p => `<div class="av"><span>${esc(p.friendly_name || 'Passkey')} <span class="mu">· cadastrado em ${esc(new Date(p.created_at).toLocaleDateString('pt-BR'))}</span></span><button type="button" class="g" data-id="${esc(p.id)}">Remover</button></div>`).join('') : 'Nenhum aparelho cadastrado ainda.';
+    pl.querySelectorAll('button[data-id]').forEach(b => { b.onclick = async () => {
+      b.disabled = true; er.textContent = '';
+      try { const r = await client.auth.passkey.delete({passkeyId: b.dataset.id}); if (r.error) er.textContent = msgPasskey(r.error); } catch (x) { er.textContent = msgPasskey(x); }
+      lista();
+    }; });
+  };
+  rg.onclick = async () => {
+    rg.disabled = true; er.textContent = '';
+    try {
+      const primeiro = qtd === 0, {error} = await client.auth.registerPasskey();
+      if (error) er.textContent = msgPasskey(error);
+      else { if (primeiro) { faceSet(true); fx.checked = true; } toast('Face ID cadastrado.', 'ok'); await lista(); }
+    } catch (x) { er.textContent = msgPasskey(x); }
+    rg.disabled = false;
+  };
+  lista().catch(x => { pl.textContent = ''; er.textContent = msgPasskey(x); });
 }
 async function sair(){ if (!client) return; try { await client.auth.signOut(); } catch (e) {} parar(); mostraLogin(); }
 function trocaSenha(){
@@ -731,17 +815,21 @@ const chaveInsegura = k => {   // trava de segurança: a chave secreta jamais po
   try { return JSON.parse(atob(k.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))).role === 'service_role'; } catch (e) { return false; }
 };
 async function boot(){
-  montaMeses(); $('#fl').onsubmit = entrar;
+  montaMeses(); $('#fl').onsubmit = entrar; $('#lp').onclick = entrarFaceId;
   if (!NUVEM) { store = LocalStore; return iniciar(); }
   if (chaveInsegura(CFG.key)) return mostraLogin('O config.js está com a chave SECRETA do Supabase. Troque pela chave pública (publishable ou anon) e gere uma chave secreta nova no Supabase, pois a atual ficou exposta.', true);
   if (!window.supabase) return mostraLogin('Não foi possível carregar vendor/supabase.js. Confira se a pasta vendor foi enviada junto com o index.html.', true);
-  client = supabase.createClient(CFG.url, CFG.key, {auth: {persistSession: true, autoRefreshToken: true, detectSessionInUrl: false}});
+  client = supabase.createClient(CFG.url, CFG.key, {auth: {persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, experimental: {passkey: true}}});
   SupaStore.c = client; store = SupaStore;
   client.auth.onAuthStateChange((ev, s) => setTimeout(() => {
     if (ev === 'SIGNED_OUT') { if (iniciado) { parar(); mostraLogin(); } }   // se já voltamos ao login (ex.: sem permissão), mantém a mensagem
     else if (ev === 'SIGNED_IN' && s && !iniciado) iniciar();
   }, 0));
   const {data} = await client.auth.getSession();
+  if (data.session && faceOn() && temPasskey()) {   // sessão guardada + "pedir Face ID": encerra só neste aparelho e exige a biometria
+    try { await client.auth.signOut({scope: 'local'}); } catch (e) {}
+    return mostraLogin();
+  }
   if (data.session) iniciar(); else mostraLogin();
 }
 boot();
